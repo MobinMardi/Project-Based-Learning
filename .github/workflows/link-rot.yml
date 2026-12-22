@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: link-rot-sweep
@@ -45,21 +45,8 @@ jobs:
           PY
           cp .github/link-rot-state.json /tmp/link-rot-state.json
 
-      - name: Commit updated sweep state
-        id: state
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if git diff --quiet -- .github/link-rot-state.json; then
-            echo "No state changes to commit."
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .github/link-rot-state.json
-            git commit -m "chore(link-rot): update sweep state [skip ci]"
-            git pull --rebase origin "$REF_NAME"
-            git push origin "HEAD:$REF_NAME"
-          fi
+      - name: Keep the workflow read-only
+        run: echo "Updated state stays in the report artifact; no repository commit or push is attempted."
 
       - name: Render report body
         id: report
@@ -79,7 +66,6 @@ jobs:
         env:
           CHECK_OUTCOME: ${{ steps.check.outcome }}
           REPORT_OUTCOME: ${{ steps.report.outcome }}
-          STATE_OUTCOME: ${{ steps.state.outcome }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -87,7 +73,8 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.write('# Link rot sweep\n\n')
               summary.write('Automatic fix PR creation is disabled to protect the existing automated/link-rot-fixes branch. Please review and fix links manually.\n\n')
-              summary.write(f"Check: {os.environ['CHECK_OUTCOME']}; state commit: {os.environ['STATE_OUTCOME']}; report: {os.environ['REPORT_OUTCOME']}.\n\n")
+              summary.write('Repository writes are disabled; updated state is saved only in this run’s artifact and is not persisted automatically.\n\n')
+              summary.write(f"Check: {os.environ['CHECK_OUTCOME']}; report: {os.environ['REPORT_OUTCOME']}.\n\n")
               if os.environ['CHECK_OUTCOME'] == 'success':
                   stats = json.loads(Path('/tmp/results.json').read_text(encoding='utf-8'))['stats']
                   summary.write('Stats: ' + ', '.join(f'{k}: {v}' for k, v in stats.items()) + '\n\n')
