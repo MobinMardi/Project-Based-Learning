@@ -906,16 +906,26 @@ def cmd_report(args):
         results_doc = json.load(fh)
     state = load_state_file(args.state)
 
-    dead, suspect, blocked, moved = [], [], [], []
+    dead, suspect, unconfirmed, blocked, moved = [], [], [], [], []
     for r in results_doc["results"]:
         st = _row(state, r["url"])
         cf = st.get("consecutive_failures", 0)
+        # State is user-controlled JSON. Treat malformed counts as unconfirmed,
+        # never as evidence that a link has failed twice.
+        if not isinstance(cf, int) or isinstance(cf, bool):
+            cf = 0
         if r["class"] == "BLOCKED":
             blocked.append((r, st))
-        elif r["class"] == "HARD_DEAD" and cf >= 2:
-            dead.append((r, st))
-        elif r["class"] == "SUSPECT" and cf >= 2:
-            suspect.append((r, st))
+        elif r["class"] == "HARD_DEAD":
+            if cf >= 2:
+                dead.append((r, st))
+            else:
+                unconfirmed.append((r, st, "Dead (unconfirmed)"))
+        elif r["class"] == "SUSPECT":
+            if cf >= 2:
+                suspect.append((r, st))
+            else:
+                unconfirmed.append((r, st, "Suspect (unconfirmed)"))
         elif r["class"] == "OK" and r.get("redirect_to"):
             moved.append((r, st))
 
@@ -946,7 +956,7 @@ def cmd_report(args):
             f"\U0001F916 An automated fix is open: {escape_md_cell(args.fix_pr_url)} -- "
             "it only covers confirmed-dead removals and moved-URL updates below; "
             "review and merge it, or edit it further before merging. Suspect links "
-            "always need a human look, and aren't included."
+            "and unconfirmed failures always need a human look, and aren't auto-fixed."
         )
         out.append("")
     out.append(f"## Dead links ({len(dead)})")
@@ -972,6 +982,27 @@ def cmd_report(args):
     out.append("")
     out.append(table(suspect) if suspect else "_None._")
     out.append("")
+    out.append(f"## Unconfirmed failures ({len(unconfirmed)})")
+    out.append("")
+    out.append("_One failed check is not confirmation; these need another check before being treated as dead or suspect._")
+    out.append("")
+    if unconfirmed:
+        out.append("| Finding | Section | Entry | URL | Status | Redirects to | First failed |")
+        out.append("|---|---|---|---|---|---|---|")
+        for r, st, finding in unconfirmed:
+            status = r.get("status") if r.get("status") is not None else (r.get("note") or "error")
+            out.append("| {finding} | {section} | {title} | {url} | {status} | {redirect} | {first_failed} |".format(
+                finding=escape_md_cell(finding),
+                section=escape_md_cell(r.get("section")),
+                title=escape_md_cell(r.get("title")),
+                url=escape_md_cell(r.get("url")),
+                status=escape_md_cell(status),
+                redirect=escape_md_cell(st.get("redirect_to")),
+                first_failed=escape_md_cell(st.get("first_failed")),
+            ))
+    else:
+        out.append("_None._")
+    out.append("")
     out.append("<details>")
     out.append(f"<summary>Blocked / unverifiable ({len(blocked)}) -- never reported as dead</summary>")
     out.append("")
@@ -979,7 +1010,12 @@ def cmd_report(args):
         out.append("| Section | Entry | URL | Reason |")
         out.append("|---|---|---|---|")
         for r, st in blocked:
-            out.append(f"| {r.get('section') or '-'} | {r.get('title') or '-'} | {r['url']} | {r.get('note') or '-'} |")
+            out.append("| {section} | {title} | {url} | {reason} |".format(
+                section=escape_md_cell(r.get("section")),
+                title=escape_md_cell(r.get("title")),
+                url=escape_md_cell(r.get("url")),
+                reason=escape_md_cell(r.get("note")),
+            ))
     else:
         out.append("_None._")
     out.append("")
