@@ -1,4 +1,5 @@
 name: Link rot sweep
+# Feature provenance marker: link-rot-artifact-state-v1
 
 on:
   schedule:
@@ -7,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: link-rot-sweep
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   sweep:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -22,13 +25,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Prepare validated prior state
+        id: prepare_state
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/link_rot_artifact_state.py prepare --seed .github/link-rot-state.json --output /tmp/link-rot-state.json
+
       - name: Check every link in README.md
         id: check
         run: |
           # Exit 1 means dead/suspect links only if a complete, consistent JSON
           # report was produced. Other failures must fail the job.
           set +e
-          python3 scripts/check_readme.py check-links --all --state .github/link-rot-state.json --json > /tmp/results.json
+          python3 scripts/check_readme.py check-links --all --state /tmp/link-rot-state.json --json > /tmp/results.json
           status=$?
           set -e
           python3 - "$status" <<'PY'
@@ -43,10 +52,9 @@ jobs:
           expected = 1 if stats['hard_dead'] or stats['suspect'] else 0
           assert int(sys.argv[1]) == expected, 'link checker failed unexpectedly'
           PY
-          cp .github/link-rot-state.json /tmp/link-rot-state.json
 
       - name: Keep the workflow read-only
-        run: echo "Updated state stays in the report artifact; no repository commit or push is attempted."
+        run: echo "State is persisted only in a separate artifact; no repository commit or push is attempted."
 
       - name: Render report body
         id: report
@@ -61,11 +69,42 @@ jobs:
           path.write_text(text, encoding='utf-8')
           PY
 
+      - name: Upload full report and raw results
+        id: report_upload
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: link-rot-report
+          path: |
+            /tmp/results.json
+            /tmp/report-body.md
+          if-no-files-found: warn
+
+      - name: Package validated next state
+        id: state_package
+        if: steps.check.outcome == 'success' && steps.report.outcome == 'success'
+        env:
+          STATE_WORKFLOW_ID: ${{ steps.prepare_state.outputs.workflow_id }}
+        run: python3 scripts/link_rot_artifact_state.py package --state /tmp/link-rot-state.json --output-dir /tmp/link-rot-state-artifact
+
+      - name: Upload versioned state artifact
+        id: state_upload
+        if: steps.state_package.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: link-rot-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/link-rot-state-artifact/
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Publish job summary
         if: always()
         env:
           CHECK_OUTCOME: ${{ steps.check.outcome }}
           REPORT_OUTCOME: ${{ steps.report.outcome }}
+          REPORT_UPLOAD_OUTCOME: ${{ steps.report_upload.outcome }}
+          STATE_PACKAGE_OUTCOME: ${{ steps.state_package.outcome }}
+          STATE_UPLOAD_OUTCOME: ${{ steps.state_upload.outcome }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -73,8 +112,8 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.write('# Link rot sweep\n\n')
               summary.write('Automatic fix PR creation is disabled to protect the existing automated/link-rot-fixes branch. Please review and fix links manually.\n\n')
-              summary.write('Repository writes are disabled; updated state is saved only in this run’s artifact and is not persisted automatically.\n\n')
-              summary.write(f"Check: {os.environ['CHECK_OUTCOME']}; report: {os.environ['REPORT_OUTCOME']}.\n\n")
+              summary.write('Repository contents are read-only. The versioned state artifact is uploaded only after a complete validated scan and report; no commit or push is attempted.\n\n')
+              summary.write(f"Check: {os.environ['CHECK_OUTCOME']}; report: {os.environ['REPORT_OUTCOME']}; report artifact: {os.environ['REPORT_UPLOAD_OUTCOME']}; state package: {os.environ['STATE_PACKAGE_OUTCOME']}; state artifact: {os.environ['STATE_UPLOAD_OUTCOME']}.\n\n")
               if os.environ['CHECK_OUTCOME'] == 'success':
                   stats = json.loads(Path('/tmp/results.json').read_text(encoding='utf-8'))['stats']
                   summary.write('Stats: ' + ', '.join(f'{k}: {v}' for k, v in stats.items()) + '\n\n')
@@ -83,16 +122,5 @@ jobs:
                   summary.write(report[:50000])
                   if len(report) > 50000:
                       summary.write('\n\n_Report truncated in summary; see the link-rot-report artifact for the full report._\n')
-              summary.write('\n\nFull report and raw results, when available, are in the link-rot-report artifact.\n')
+              summary.write('\n\nFull report and raw results, when available, are in the link-rot-report artifact. State is kept separately in the versioned link-rot-state artifact.\n')
           PY
-
-      - name: Upload full report and raw results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: link-rot-report
-          path: |
-            /tmp/results.json
-            /tmp/report-body.md
-            /tmp/link-rot-state.json
-          if-no-files-found: warn
